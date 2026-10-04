@@ -1302,6 +1302,8 @@ def transcribir(file_path: str, model_name: str, language: str,
     progress_active = [True]
     progress_tracker_ref = [None]
     last_progress_emit = [0.0]
+    last_partial_save = [0.0]
+    last_saved_segs_len = [0]
     max_pct_emitted = [15.0]
     max_processed_sec_emitted = [0.0]
 
@@ -1401,35 +1403,40 @@ def transcribir(file_path: str, model_name: str, language: str,
                     eta_whisper = max(0.0, total_time_est - elapsed)
                     eta_sec = eta_whisper + overhead_post
 
-                    last_progress_emit[0] = now
-                    prog_data = {
-                        "pct": round(pct_global, 1),
-                        "eta_sec": round(eta_sec),
-                        "speed": round(self.estimated_speed, 1),
-                        "stage": 2,
-                        "processed_sec": round(processed_sec, 1),
-                        "total_sec": round(audio_duration, 1),
-                        "substage": "Decodificación Acústica Fonética",
-                        "action": f"Decodificando inferencia fonética ({processed_sec:.1f}s / {audio_duration:.1f}s) • Whisper {resolved_model} activo",
-                        "msg": f"Decodificando audio con Whisper ({pct_global:.1f}%)..."
-                    }
-                    print(f"[whisper_progress] {json.dumps(prog_data)}", file=sys.stderr, flush=True)
+                    # Throttling inteligente de emisión de progreso (4 Hz = cada 250ms o fin)
+                    if now - last_progress_emit[0] >= 0.25 or frac >= 1.0:
+                        last_progress_emit[0] = now
+                        prog_data = {
+                            "pct": round(pct_global, 1),
+                            "eta_sec": round(eta_sec),
+                            "speed": round(self.estimated_speed, 1),
+                            "stage": 2,
+                            "processed_sec": round(processed_sec, 1),
+                            "total_sec": round(audio_duration, 1),
+                            "substage": "Decodificación Acústica Fonética",
+                            "action": f"Decodificando inferencia fonética ({processed_sec:.1f}s / {audio_duration:.1f}s) • Whisper {resolved_model} activo",
+                            "msg": f"Decodificando audio con Whisper ({pct_global:.1f}%)..."
+                        }
+                        print(f"[whisper_progress] {json.dumps(prog_data)}", file=sys.stderr, flush=True)
 
-                    # Captura y resguardo en disco de la transcripción parcial en tiempo real
-                    try:
-                        caller_frame = sys._getframe(1)
-                        live_segs = caller_frame.f_locals.get("all_segments")
-                        if live_segs and partial_output_path:
-                            guardar_transcripcion_parcial(
-                                partial_output_path,
-                                live_segs,
-                                caller_frame.f_locals.get("language", language_usado),
-                                resolved_model,
-                                audio_duration,
-                                diarize=diarize
-                            )
-                    except Exception:
-                        pass
+                    # Resguardo atómico parcial en disco throttled (máx una vez cada 3.5 segundos y solo si hay nuevos segmentos)
+                    if now - last_partial_save[0] >= 3.5 or frac >= 1.0:
+                        try:
+                            caller_frame = sys._getframe(1)
+                            live_segs = caller_frame.f_locals.get("all_segments")
+                            if live_segs and partial_output_path and len(live_segs) != last_saved_segs_len[0]:
+                                last_partial_save[0] = now
+                                last_saved_segs_len[0] = len(live_segs)
+                                guardar_transcripcion_parcial(
+                                    partial_output_path,
+                                    live_segs,
+                                    caller_frame.f_locals.get("language", language_usado),
+                                    resolved_model,
+                                    audio_duration,
+                                    diarize=diarize
+                                )
+                        except Exception:
+                            pass
 
         tqdm.tqdm = WhisperProgressTracker
         ticker_thread = threading.Thread(target=ticker_tiempo_real, daemon=True)

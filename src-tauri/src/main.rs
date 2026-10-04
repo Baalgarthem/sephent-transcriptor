@@ -1799,7 +1799,7 @@ async fn transcribir_audio_whisper(
         let stderr = child.stderr.take().ok_or("No se pudo capturar stderr de whisper")?;
         let stdout = child.stdout.take().ok_or("No se pudo capturar stdout de whisper")?;
 
-        let lineas_stderr = std::sync::Arc::new(Mutex::new(Vec::<String>::new()));
+        let lineas_stderr = std::sync::Arc::new(Mutex::new(std::collections::VecDeque::<String>::with_capacity(105)));
         let lineas_stderr_clone = lineas_stderr.clone();
 
         let window_clone = window.clone();
@@ -1810,14 +1810,15 @@ async fn transcribir_audio_whisper(
             let mut max_proc_sec: f64 = 0.0;
             let mut max_stage: usize = 1;
             let mut ultimo_total_sec: Option<f64> = None;
+            let mut ultimo_emit = std::time::Instant::now();
 
             for l in reader.lines().map_while(Result::ok) {
                 let trimmed = l.trim();
                 if !trimmed.is_empty() {
                     if let Ok(mut buffer) = lineas_stderr_clone.lock() {
-                        buffer.push(trimmed.to_string());
+                        buffer.push_back(trimmed.to_string());
                         if buffer.len() > 100 {
-                            buffer.remove(0);
+                            buffer.pop_front();
                         }
                     }
 
@@ -1831,6 +1832,7 @@ async fn transcribir_audio_whisper(
                             let eta_sec = v.get("eta_sec").and_then(|x| x.as_f64()).map(|s| s as u64);
                             let speed = v.get("speed").and_then(|x| x.as_f64()).unwrap_or(1.0);
                             let stage_raw = v.get("stage").and_then(|x| x.as_u64()).unwrap_or(2) as usize;
+                            let cambio_etapa = stage_raw > max_stage;
                             max_stage = usize::max(max_stage, stage_raw);
 
                             if let Some(ps) = v.get("processed_sec").and_then(|x| x.as_f64()) {
@@ -1846,19 +1848,24 @@ async fn transcribir_audio_whisper(
                             let action = v.get("action").and_then(|x| x.as_str());
                             let substage = v.get("substage").and_then(|x| x.as_str());
 
-                            let _ = window_clone.emit("transcripcion-progreso", serde_json::json!({
-                                "porcentaje": pct,
-                                "mensaje": msg,
-                                "tiempoEstimadoSegundos": eta_sec,
-                                "velocidadFactor": speed,
-                                "etapaActual": max_stage,
-                                "totalEtapas": total_etapas,
-                                "segundosProcesadosAudio": proc_sec,
-                                "totalSegundosAudio": ultimo_total_sec,
-                                "accionActual": action,
-                                "nombreEtapa": substage,
-                                "detalle": trimmed
-                            }));
+                            // Throttling IPC adaptativo: emitir cada >= 80ms, al cambiar de etapa o al finalizar
+                            let ahora = std::time::Instant::now();
+                            if ahora.duration_since(ultimo_emit).as_millis() >= 80 || pct >= 99.0 || cambio_etapa {
+                                ultimo_emit = ahora;
+                                let _ = window_clone.emit("transcripcion-progreso", serde_json::json!({
+                                    "porcentaje": pct,
+                                    "mensaje": msg,
+                                    "tiempoEstimadoSegundos": eta_sec,
+                                    "velocidadFactor": speed,
+                                    "etapaActual": max_stage,
+                                    "totalEtapas": total_etapas,
+                                    "segundosProcesadosAudio": proc_sec,
+                                    "totalSegundosAudio": ultimo_total_sec,
+                                    "accionActual": action,
+                                    "nombreEtapa": substage,
+                                    "detalle": trimmed
+                                }));
+                            }
                             continue;
                         }
                     }
@@ -1912,21 +1919,24 @@ async fn transcribir_audio_whisper(
                         max_pct
                     };
 
-                    max_pct = f64::max(max_pct, pct_fallback);
-                    max_stage = usize::max(max_stage, etapa_num);
-                    let proc_sec = if max_proc_sec > 0.0 { Some(max_proc_sec) } else { None };
+                    let es_hito_etapa = trimmed.contains("ETAPA") || trimmed.contains("Cargando modelo") || trimmed.contains("Transcribiendo") || trimmed.contains("Diarizando") || trimmed.contains("Sincronizando");
+                    if es_hito_etapa || pct_fallback > max_pct || etapa_num > max_stage {
+                        max_pct = f64::max(max_pct, pct_fallback);
+                        max_stage = usize::max(max_stage, etapa_num);
+                        let proc_sec = if max_proc_sec > 0.0 { Some(max_proc_sec) } else { None };
 
-                    let _ = window_clone.emit("transcripcion-progreso", serde_json::json!({
-                        "porcentaje": max_pct,
-                        "mensaje": msg,
-                        "etapaActual": max_stage,
-                        "totalEtapas": total_etapas,
-                        "segundosProcesadosAudio": proc_sec,
-                        "totalSegundosAudio": ultimo_total_sec,
-                        "accionActual": accion_actual,
-                        "nombreEtapa": nombre_etapa,
-                        "detalle": trimmed
-                    }));
+                        let _ = window_clone.emit("transcripcion-progreso", serde_json::json!({
+                            "porcentaje": max_pct,
+                            "mensaje": msg,
+                            "etapaActual": max_stage,
+                            "totalEtapas": total_etapas,
+                            "segundosProcesadosAudio": proc_sec,
+                            "totalSegundosAudio": ultimo_total_sec,
+                            "accionActual": accion_actual,
+                            "nombreEtapa": nombre_etapa,
+                            "detalle": trimmed
+                        }));
+                    }
                 }
             }
         });
@@ -2055,7 +2065,7 @@ async fn transcribir_audio_whisper(
                         "mensaje": "Transcripción detenida por el usuario. Expediente parcial rescatado con éxito."
                     }));
                 } else if !status.success() || val.get("error").is_some() {
-                    let stderr_str = lineas_stderr.lock().map(|l| l.join("\n")).unwrap_or_default();
+                    let stderr_str = lineas_stderr.lock().map(|l| l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
                     let err_detalle = val.get("error")
                         .and_then(|e| e.as_str())
                         .unwrap_or("Fallo prematuro durante el procesamiento acústico.");
@@ -2102,7 +2112,7 @@ async fn transcribir_audio_whisper(
             return Err("Transcripción cancelada por el usuario antes de procesar segmentos.".to_string());
         }
 
-        let stderr_str = lineas_stderr.lock().map(|l| l.join("\n")).unwrap_or_default();
+        let stderr_str = lineas_stderr.lock().map(|l| l.iter().map(|s| s.as_str()).collect::<Vec<_>>().join("\n")).unwrap_or_default();
         let err_detalle = if let Some(ref val) = val_parsed_opt {
             val.get("error").and_then(|e| e.as_str()).unwrap_or("Error en motor Whisper")
         } else {

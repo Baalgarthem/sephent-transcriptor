@@ -138,7 +138,7 @@ function colorPorEtapa(etapa: number, esCompletado: boolean): string {
   }
 }
 
-export const TranscriptionProgressBar: React.FC<TranscriptionProgressBarProps> = ({
+const TranscriptionProgressBarComponent: React.FC<TranscriptionProgressBarProps> = ({
   porcentaje,
   etapaActual = 1,
   totalEtapas = 4,
@@ -327,26 +327,6 @@ export const TranscriptionProgressBar: React.FC<TranscriptionProgressBarProps> =
     return () => cancelAnimationFrame(animId);
   }, [porcentajeObjetivo]);
 
-  // Micro-avance continuo durante la decodificación activa si el backend no emite evento
-  // IMPORTANTE: Nunca sobrepasa porcentajeObjetivo para garantizar monotonicidad absoluta
-  useEffect(() => {
-    if (porcentajeObjetivo >= 100 || porcentajeObjetivo <= 0 || etapaActual !== 2) {
-      return;
-    }
-
-    const microTicker = setInterval(() => {
-      setPorcentajeVisual((actual) => {
-        // Solo avanza si el valor visual aún no ha alcanzado porcentajeObjetivo (suavizado sin overshoot)
-        if (actual < porcentajeObjetivo && actual < 99) {
-          return Math.min(porcentajeObjetivo, actual + 0.03);
-        }
-        return actual;
-      });
-    }, 150);
-
-    return () => clearInterval(microTicker);
-  }, [porcentajeObjetivo, etapaActual]);
-
   const colorBarra = colorPorEtapa(etapaActual, esCompletado);
 
   const porcentajeTexto = esCompletado
@@ -408,30 +388,6 @@ export const TranscriptionProgressBar: React.FC<TranscriptionProgressBarProps> =
         transition: 'border-color 0.3s ease, box-shadow 0.3s ease',
       }}
     >
-      {/* ── Estilos y Animaciones CSS Optimizadas por GPU ── */}
-      <style>{`
-        @keyframes sephent-live-dot {
-          0%, 100% { opacity: 1; transform: scale(1); }
-          50% { opacity: 0.35; transform: scale(1.3); }
-        }
-        @keyframes sephent-bar-shimmer {
-          0% { background-position: 0 0; }
-          100% { background-position: 2.5rem 0; }
-        }
-        @keyframes sephent-wave-1 {
-          0%, 100% { height: 4px; }
-          50% { height: 14px; }
-        }
-        @keyframes sephent-wave-2 {
-          0%, 100% { height: 12px; }
-          50% { height: 5px; }
-        }
-        @keyframes sephent-wave-3 {
-          0%, 100% { height: 6px; }
-          50% { height: 15px; }
-        }
-      `}</style>
-
       {/* ── 1. STEPPER VISUAL DE ETAPAS DEL PIPELINE (EXPLÍCITO Y SIN TRUNCAR) ── */}
       <div style={{ marginBottom: '1.15rem' }}>
         <div
@@ -883,3 +839,10 @@ const MetricCard: React.FC<{
     )}
   </div>
 );
+
+/**
+ * Exportación optimizada con React.memo para evitar re-renderizados innecesarios
+ * cuando el componente padre actualiza estados ajenos a la telemetría activa.
+ */
+export const TranscriptionProgressBar = React.memo(TranscriptionProgressBarComponent);
+export default TranscriptionProgressBar;
